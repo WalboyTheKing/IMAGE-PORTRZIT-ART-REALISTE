@@ -1,0 +1,6 @@
+{
+  "name": "AI Image Studio",
+  "description": "Studio de création et transformation d'images par intelligence artificielle avec moteur local ComfyUI et bibliothèque de styles.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
