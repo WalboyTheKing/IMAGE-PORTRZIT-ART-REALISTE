@@ -75,7 +75,11 @@ export async function createStudioApp(deps: StudioAppDependencies = {}) {
     new ExternalProvider(config.externalProviderUrl, config.externalProviderKey),
   ];
 
-  const jobManager = new GenerationJobManager(repository, providers);
+  const jobManager = new GenerationJobManager(
+    repository,
+    providers,
+    config.hasGeminiAssistantKey
+  );
 
   const app = express();
   app.disable('x-powered-by');
@@ -359,9 +363,14 @@ export async function createStudioApp(deps: StudioAppDependencies = {}) {
           : 'txt2img';
 
       const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-      if (!prompt && !body.customization) {
+      const hasReferencePhoto =
+        (mode === 'img2img' || mode === 'reference') &&
+        typeof body.referenceImageId === 'string' &&
+        body.referenceImageId.trim().length > 0;
+
+      if (!prompt && !body.customization && !hasReferencePhoto) {
         res.status(400).json({
-          error: 'Veuillez saisir une description pour lancer la génération.',
+          error: 'Veuillez saisir une description ou importer une photo pour lancer la génération.',
         });
         return;
       }
@@ -376,6 +385,10 @@ export async function createStudioApp(deps: StudioAppDependencies = {}) {
       const job = await jobManager.enqueueGeneration({
         mode,
         profile: body.profile,
+        autoOrchestrate:
+          typeof body.autoOrchestrate === 'boolean'
+            ? body.autoOrchestrate
+            : true,
         prompt,
         negativePrompt:
           typeof body.negativePrompt === 'string'

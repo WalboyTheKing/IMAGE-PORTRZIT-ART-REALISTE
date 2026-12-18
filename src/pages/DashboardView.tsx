@@ -200,8 +200,7 @@ export function DashboardView({
                       onApplyPreset({
                         tab: 'transform',
                         styleId: 'african-semi-realistic',
-                        prompt:
-                          'Reproduire fidèlement la personne, sa coiffure et ses vêtements de la photo d’origine avec un rendu portrait numérique semi-réaliste lissé et lumineux',
+                        prompt: '',
                         subjectType: 'libre',
                       })
                     }

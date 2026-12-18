@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { STYLE_PRESETS, WORKFLOW_PROFILES } from '../shared/styles.ts';
+import type { ImageAnalysisResult } from '../shared/types.ts';
+import { selectOptimalWorkflow } from '../server/ai/workflowSelector.ts';
 import { createStudioApp } from '../server/app.ts';
 import { compileStudioPrompt } from '../server/promptBuilder.ts';
 import {
@@ -19,6 +21,10 @@ import {
   LocalFileRepository,
   readImageDimensionsFromBuffer,
 } from '../server/repository.ts';
+import { buildModelRegistryFromObjectInfo } from '../server/services/modelRegistry.ts';
+import { buildCpuFallbackWorkflow } from '../server/workflows/cpuFallback.ts';
+import { buildFamilyPortraitWorkflow } from '../server/workflows/familyPortrait.ts';
+import { buildPortraitIdentityWorkflow } from '../server/workflows/portraitIdentity.ts';
 
 const VALID_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -181,6 +187,184 @@ test('buildTxt2ImgWorkflow et buildImg2ImgWorkflow utilisent crop:disabled et c�
   assert.equal(detailed.modulesUsed.includes('ControlNet Canny'), true);
 });
 
+test('buildModelRegistryFromObjectInfo, selectOptimalWorkflow et les builders modulaires SDXL / Famille / CPU', () => {
+  const inspected = buildModelRegistryFromObjectInfo({
+    endpointUrl: 'https://colab-gpu.trycloudflare.com',
+    endpointRole: 'gpu',
+    nodeSchemas: {
+      CheckpointLoaderSimple: {
+        input: {
+          required: {
+            ckpt_name: [['sd_xl_base_1.0.safetensors', 'DreamShaper_8_pruned.safetensors']],
+          },
+        },
+      },
+      LoraLoader: {
+        input: {
+          required: {
+            lora_name: [['ip-adapter-faceid-plusv2_sdxl_lora.safetensors', 'african_painterly_sdxl.safetensors']],
+          },
+        },
+      },
+      IPAdapterUnifiedLoaderFaceID: {
+        input: {
+          required: {
+            preset: [['FACEID PLUS V2', 'FACEID']],
+            provider: [['CUDA', 'CPU']],
+          },
+        },
+      },
+      IPAdapterFaceID: {
+        input: {
+          required: {
+            weight_faceidv2: ['FLOAT', {}],
+            weight_type: [['linear']],
+            combine_embeds: [['concat']],
+            embeds_scaling: [['V only']],
+          },
+        },
+      },
+      IPAdapterInsightFaceLoader: { input: { required: {} } },
+      ControlNetLoader: {
+        input: {
+          required: {
+            control_net_name: [['diffusers_xl_canny_full.safetensors', 'thibaud_xl_openpose.safetensors']],
+          },
+        },
+      },
+      ControlNetApplyAdvanced: { input: { required: {} } },
+      Canny: { input: { required: {} } },
+      DWPreprocessor: { input: { required: {} } },
+    },
+  });
+
+  assert.equal(inspected.registry.sdxlStackReady, true);
+  assert.equal(inspected.registry.sdxlCheckpoints[0], 'sd_xl_base_1.0.safetensors');
+  assert.equal(inspected.registry.sd15Checkpoints[0], 'DreamShaper_8_pruned.safetensors');
+  assert.equal(inspected.registry.controlNetCannySdxl, 'diffusers_xl_canny_full.safetensors');
+  assert.equal(inspected.registry.artisticLoras[0], 'african_painterly_sdxl.safetensors');
+
+  const soloAnalysis: ImageAnalysisResult = {
+    analyzedWithAi: true,
+    personCount: 1,
+    category: 'individual',
+    sourceWidth: 1200,
+    sourceHeight: 1600,
+    aspectRatioLabel: '3:4',
+    hairstyleSummary: 'short natural afro hair',
+    clothingSummary: 'white shirt',
+    compositionSummary: 'portrait',
+    lightingSummary: 'soft light',
+    forbiddenHallucinations: ['braids'],
+    persons: [],
+    faithfulDescriptionEn: 'a man with short natural hair wearing a white shirt',
+  };
+
+  const soloDecision = selectOptimalWorkflow({
+    analysis: soloAnalysis,
+    registry: inspected.registry,
+  });
+  assert.equal(soloDecision.workflowId, 'portrait_individual_sdxl');
+  assert.equal(soloDecision.architecture, 'sdxl');
+  assert.equal(soloDecision.useFaceId, true);
+  assert.equal(soloDecision.useControlNet, true);
+  assert.equal(soloDecision.controlNetType, 'canny');
+  assert.equal(soloDecision.artisticLoraName, 'african_painterly_sdxl.safetensors');
+
+  const soloGraph = buildPortraitIdentityWorkflow({
+    decision: soloDecision,
+    registry: inspected.registry,
+    nodeSchemas: inspected.nodeSchemas,
+    uploadedFilename: 'solo.jpg',
+    positivePrompt: 'pos',
+    negativePrompt: 'neg',
+    seed: 42,
+  });
+  assert.equal(
+    soloGraph.modulesUsed.some((m) => {
+      const lower = m.toLowerCase();
+      return lower.includes('faceid') && lower.includes('plus v2');
+    }),
+    true
+  );
+  assert.equal(soloGraph.modulesUsed.some((m) => m.includes('ControlNet Canny')), true);
+  assert.equal(soloGraph.modulesUsed.some((m) => m.includes('LoRA')), true);
+  assert.equal(
+    (soloGraph.workflow['9'] as { inputs: { crop: string } }).inputs.crop,
+    'disabled'
+  );
+
+  // Family photo must choose Workflow B and disable single-face FaceID collapse
+  const familyAnalysis: ImageAnalysisResult = {
+    ...soloAnalysis,
+    personCount: 3,
+    category: 'family',
+    sourceWidth: 1600,
+    sourceHeight: 1200,
+    aspectRatioLabel: '4:3',
+  };
+  const familyDecision = selectOptimalWorkflow({
+    analysis: familyAnalysis,
+    registry: inspected.registry,
+  });
+  assert.equal(familyDecision.workflowId, 'couple_family_sdxl');
+  const familyGraph = buildFamilyPortraitWorkflow({
+    decision: familyDecision,
+    registry: inspected.registry,
+    nodeSchemas: inspected.nodeSchemas,
+    uploadedFilename: 'family.jpg',
+    positivePrompt: 'pos',
+    negativePrompt: 'neg',
+    seed: 43,
+  });
+  assert.equal(familyGraph.modulesUsed.some((m) => m.includes('FaceID')), false);
+  assert.equal(familyGraph.modulesUsed.some((m) => m.includes('ControlNet Canny')), true);
+
+  // Full body photo must select OpenPose when available
+  const fullBodyAnalysis: ImageAnalysisResult = {
+    ...soloAnalysis,
+    category: 'full_body',
+  };
+  const fullBodyDecision = selectOptimalWorkflow({
+    analysis: fullBodyAnalysis,
+    registry: inspected.registry,
+  });
+  assert.equal(fullBodyDecision.workflowId, 'full_body_sdxl');
+  assert.equal(fullBodyDecision.controlNetType, 'openpose');
+
+  // CPU endpoint forces cpu_fallback_sd15
+  const cpuInspected = buildModelRegistryFromObjectInfo({
+    endpointUrl: 'http://127.0.0.1:8188',
+    endpointRole: 'cpu',
+    nodeSchemas: {
+      CheckpointLoaderSimple: {
+        input: { required: { ckpt_name: [['DreamShaper_8_pruned.safetensors']] } },
+      },
+    },
+  });
+  const cpuDecision = selectOptimalWorkflow({
+    analysis: soloAnalysis,
+    registry: cpuInspected.registry,
+  });
+  assert.equal(cpuDecision.workflowId, 'cpu_fallback_sd15');
+  assert.equal(cpuDecision.architecture, 'sd15');
+  const cpuGraph = buildCpuFallbackWorkflow({
+    decision: cpuDecision,
+    registry: cpuInspected.registry,
+    nodeSchemas: cpuInspected.nodeSchemas,
+    uploadedFilename: 'cpu.jpg',
+    positivePrompt: 'pos',
+    negativePrompt: 'neg',
+    seed: 44,
+  });
+  assert.equal(cpuGraph.modulesUsed.length, 1);
+  assert.equal(cpuGraph.modulesUsed[0], 'SD15 (384×512)');
+  assert.equal(
+    (cpuGraph.workflow['9'] as { inputs: { crop: string } }).inputs.crop,
+    'disabled'
+  );
+});
+
 test('detectImageMimeFromMagicBytes et confinement de chemin bloquent les fichiers invalides', async () => {
   assert.equal(detectImageMimeFromMagicBytes(VALID_PNG), 'image/png');
   assert.equal(
@@ -199,7 +383,7 @@ test('detectImageMimeFromMagicBytes et confinement de chemin bloquent les fichie
   }
 });
 
-test('API Express : upload sécurisé, double endpoint GPU/CPU, génération, évaluation 4 critères et suppression', async () => {
+test('API Express : upload sécurisé, génération autonome sans prompt obligatoire, évaluation 4 critères et suppression', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-studio-api-'));
   const { app } = await createStudioApp({
     config: {
@@ -289,38 +473,47 @@ test('API Express : upload sécurisé, double endpoint GPU/CPU, génération, é
     assert.equal(uploadJson.upload.width, 1);
     assert.equal(uploadJson.upload.height, 1);
 
-    // 5. Enqueue img2img generation with profile
+    // 5. Enqueue autonomous img2img generation with optional empty prompt
     const genRes = await fetch(`${baseUrl}/api/generations`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         mode: 'img2img',
-        profile: 'portrait_identity',
-        prompt: 'Portrait africain semi-réaliste',
+        autoOrchestrate: true,
+        prompt: '',
         styleId: 'african-semi-realistic',
         providerId: 'mock-test-only',
-        aspectRatio: '4:5',
         referenceImageId: uploadJson.upload.id,
         seed: 777,
       }),
     });
     assert.equal(genRes.status, 201);
     const genJson = (await genRes.json()) as {
-      job: { id: string; profile?: string; seed: number };
+      job: { id: string; seed: number };
     };
-    assert.equal(genJson.job.profile, 'portrait_identity');
     assert.equal(genJson.job.seed, 777);
 
-    // Poll until completed
-    let completedJob: { status: string; outputImages: Array<{ url: string }> } | null =
-      null;
+    // Poll until completed and verify orchestration reports exist
+    let completedJob: {
+      status: string;
+      outputImages: Array<{ url: string }>;
+      internalWorkflow?: string;
+      imageAnalysis?: { personCount: number };
+      qualityReport?: { summary: string };
+    } | null = null;
     for (let i = 0; i < 20; i += 1) {
       await new Promise((r) => setTimeout(r, 40));
       const pollRes = await fetch(
         `${baseUrl}/api/generations/${genJson.job.id}`
       );
       const pollJson = (await pollRes.json()) as {
-        job: { status: string; outputImages: Array<{ url: string }> };
+        job: {
+          status: string;
+          outputImages: Array<{ url: string }>;
+          internalWorkflow?: string;
+          imageAnalysis?: { personCount: number };
+          qualityReport?: { summary: string };
+        };
       };
       if (pollJson.job.status === 'completed') {
         completedJob = pollJson.job;
@@ -329,6 +522,9 @@ test('API Express : upload sécurisé, double endpoint GPU/CPU, génération, é
     }
     assert.ok(completedJob);
     assert.equal(completedJob.outputImages.length, 1);
+    assert.ok(completedJob.internalWorkflow);
+    assert.ok(completedJob.imageAnalysis);
+    assert.ok(completedJob.qualityReport?.summary);
 
     // 6. Verify 4-criteria evaluation endpoint
     const evalRes = await fetch(

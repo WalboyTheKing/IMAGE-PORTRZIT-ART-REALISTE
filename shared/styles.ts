@@ -68,11 +68,24 @@ export const WORKFLOW_PROFILES: Record<
   },
 };
 
+export const SDXL_REFERENCE_DEFAULTS = {
+  width: 768,
+  height: 1024,
+  steps: 28,
+  cfg: 5.0,
+  sampler: 'dpmpp_2m_sde',
+  scheduler: 'karras',
+  denoise: 0.28,
+  faceIdStrength: 0.75,
+  controlNetCannyStrength: 0.45,
+  artisticLoraStrength: 0.65,
+};
+
 export const RECOMMENDED_PORTRAIT_PROMPTS = {
   positive:
-    'semi-realistic African digital portrait painting, smooth luminous skin shading, soft studio lighting, preserve exact original face, preserve original short hair or hairstyle, preserve original clothing, clean facial proportions, refined painterly finish',
+    'semi-realistic African digital portrait painting, smooth luminous skin shading, sculpted facial volume, expressive eyes, finely rendered natural hair, detailed original clothing, harmonious warm studio lighting, softly blurred background, polished digital illustration finish, preserve exact original identity',
   negative:
-    'changed hairstyle, added braids, cornrows, dreadlocks, curly wig, altered face, different person, plastic skin, extra fingers, deformed hands, blurry eyes, low quality, cropped head, bad anatomy',
+    'changed hairstyle, added braids, cornrows, dreadlocks, curly wig, altered face, different person, face swap artifact, plastic skin, extra fingers, deformed hands, blurry eyes, cropped head, missing person, low quality, watermark',
 };
 
 export const ASPECT_RATIOS: AspectRatioOption[] = [

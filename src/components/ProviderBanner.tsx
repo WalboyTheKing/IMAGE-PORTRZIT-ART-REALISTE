@@ -21,7 +21,12 @@ export function ProviderBanner({
 
   const isReady = comfy.status === 'ready';
   const extras: string[] = [];
-  if (comfy.capabilities.ipAdapterDetected) {
+  if (comfy.capabilities.sdxlReady) {
+    extras.push('SDXL complet prêt');
+  }
+  if (comfy.capabilities.faceIdDetected) {
+    extras.push('FaceID actif');
+  } else if (comfy.capabilities.ipAdapterDetected) {
     extras.push('IP-Adapter actif');
   }
   if (comfy.capabilities.controlNetDetected) {

@@ -380,6 +380,25 @@ export function GalleryView({
                     )}
                 </div>
 
+                {(selectedItem.workflowReason || selectedItem.qualityReport?.summary) && (
+                  <div className="pt-2 border-t border-white/8 space-y-1.5 text-xs">
+                    {selectedItem.workflowReason && (
+                      <div>
+                        <span className="text-zinc-500 block">Stratégie automatique</span>
+                        <span className="text-zinc-200">{selectedItem.workflowReason}</span>
+                      </div>
+                    )}
+                    {selectedItem.qualityReport?.summary && (
+                      <div>
+                        <span className="text-zinc-500 block">Contrôle qualité</span>
+                        <span className="text-zinc-200">
+                          {selectedItem.qualityReport.summary}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="pt-2 border-t border-white/8 space-y-2">
                   <div className="text-xs text-zinc-400">
                     Évaluation (Identité · Coiffure · Vêtements · Style)

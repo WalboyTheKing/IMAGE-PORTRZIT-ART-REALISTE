@@ -3,6 +3,7 @@ import type {
   ProviderInfo,
   StudioSettings,
   UploadedReference,
+  WorkflowSelectionDecision,
 } from '../../shared/types.ts';
 
 export interface ProviderExecutionContext {
@@ -12,6 +13,7 @@ export interface ProviderExecutionContext {
     record: UploadedReference;
     buffer: Buffer;
   };
+  workflowDecision?: WorkflowSelectionDecision;
   onProgress: (progress: number, message: string, providerPromptId?: string) => Promise<void>;
   signal: AbortSignal;
 }

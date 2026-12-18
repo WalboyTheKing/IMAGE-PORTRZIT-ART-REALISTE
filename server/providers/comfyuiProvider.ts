@@ -2,9 +2,21 @@ import crypto from 'node:crypto';
 import type {
   ControlNetType,
   ImageWorkflowProfile,
+  ModelRegistrySummary,
   ProviderInfo,
   StudioSettings,
 } from '../../shared/types.ts';
+import {
+  buildModelRegistryFromObjectInfo,
+  type ComfyObjectInfoNodeSchema,
+  INSPECTED_COMFY_NODES,
+} from '../services/modelRegistry.ts';
+import { buildCpuFallbackWorkflow } from '../workflows/cpuFallback.ts';
+import { buildFamilyPortraitWorkflow } from '../workflows/familyPortrait.ts';
+import { buildFullBodyPortraitWorkflow } from '../workflows/fullBodyPortrait.ts';
+import { buildPortraitIdentityWorkflow } from '../workflows/portraitIdentity.ts';
+import { resolveGpuComfyEndpoint } from './gpuProvider.ts';
+import { resolveLocalComfyEndpoint } from './localProvider.ts';
 import type {
   AIProvider,
   ProviderExecutionContext,
@@ -24,13 +36,6 @@ interface ComfySystemStats {
     vram_total?: number;
     vram_free?: number;
   }>;
-}
-
-interface ComfyObjectInfoNode {
-  input?: {
-    required?: Record<string, unknown>;
-    optional?: Record<string, unknown>;
-  };
 }
 
 interface ComfyHistoryEntry {
@@ -78,7 +83,7 @@ function extractStringChoices(field: unknown): string[] {
 }
 
 export function parseComfyObjectInfoCapabilities(
-  objectInfo: Record<string, ComfyObjectInfoNode | undefined>
+  objectInfo: Record<string, ComfyObjectInfoNodeSchema | undefined>
 ): DetectedComfyCapabilities {
   const ipUnified = objectInfo.IPAdapterUnifiedLoader;
   const ipAdv = objectInfo.IPAdapterAdvanced;
@@ -340,7 +345,6 @@ export function buildImg2ImgWorkflowDetailed(
 
   const caps = params.detectedCapabilities;
 
-  // Dynamic IP-Adapter branch
   if (
     params.useIPAdapter &&
     caps?.ipAdapterUnifiedLoader &&
@@ -374,7 +378,6 @@ export function buildImg2ImgWorkflowDetailed(
     }
   }
 
-  // Dynamic ControlNet branch
   const desiredCn: ControlNetType = params.controlNetType ?? 'canny';
   if (
     params.useControlNet &&
@@ -503,6 +506,8 @@ export function buildImg2ImgWorkflow(
 interface EndpointProbeResult {
   provider: ProviderInfo;
   detectedCapabilities?: DetectedComfyCapabilities;
+  registry?: ModelRegistrySummary;
+  nodeSchemas?: Record<string, ComfyObjectInfoNodeSchema | undefined>;
 }
 
 export class ComfyUIProvider implements AIProvider {
@@ -542,7 +547,7 @@ export class ComfyUIProvider implements AIProvider {
   private async fetchObjectInfoNode(
     baseUrl: string,
     nodeClass: string
-  ): Promise<ComfyObjectInfoNode | undefined> {
+  ): Promise<ComfyObjectInfoNodeSchema | undefined> {
     try {
       const res = await this.fetchWithTimeout(
         `${baseUrl}/object_info/${encodeURIComponent(nodeClass)}`,
@@ -552,7 +557,10 @@ export class ComfyUIProvider implements AIProvider {
       if (!res.ok) {
         return undefined;
       }
-      const data = (await res.json()) as Record<string, ComfyObjectInfoNode>;
+      const data = (await res.json()) as Record<
+        string,
+        ComfyObjectInfoNodeSchema
+      >;
       return data[nodeClass];
     } catch {
       return undefined;
@@ -565,7 +573,8 @@ export class ComfyUIProvider implements AIProvider {
     fallbackNote?: string
   ): Promise<EndpointProbeResult> {
     const baseUrl = rawUrl.replace(/\/+$/, '');
-    const roleLabel = role === 'gpu' ? 'ComfyUI GPU T4 (0 FCFA)' : 'ComfyUI Local (0 FCFA)';
+    const roleLabel =
+      role === 'gpu' ? 'ComfyUI GPU T4 (0 FCFA)' : 'ComfyUI Local (0 FCFA)';
 
     try {
       const statsRes = await this.fetchWithTimeout(
@@ -596,51 +605,48 @@ export class ComfyUIProvider implements AIProvider {
       }
 
       const stats = (await statsRes.json()) as ComfySystemStats;
-
-      const nodeNames = [
-        'CheckpointLoaderSimple',
-        'IPAdapterUnifiedLoader',
-        'IPAdapterAdvanced',
-        'ControlNetLoader',
-        'ControlNetApplyAdvanced',
-        'Canny',
-        'DepthAnythingPreprocessor',
-        'MiDaS-DepthMapPreprocessor',
-        'UpscaleModelLoader',
-      ] as const;
-
       const fetchedNodes = await Promise.all(
-        nodeNames.map(async (name) => [
+        INSPECTED_COMFY_NODES.map(async (name) => [
           name,
           await this.fetchObjectInfoNode(baseUrl, name),
         ] as const)
       );
 
-      const nodeMap: Record<string, ComfyObjectInfoNode | undefined> = {};
+      const nodeMap: Record<string, ComfyObjectInfoNodeSchema | undefined> = {};
       for (const [name, node] of fetchedNodes) {
         nodeMap[name] = node;
       }
 
-      const checkpoints = extractStringChoices(
-        nodeMap.CheckpointLoaderSimple?.input?.required?.ckpt_name
-      );
+      const inspected = buildModelRegistryFromObjectInfo({
+        endpointUrl: baseUrl,
+        endpointRole: role,
+        nodeSchemas: nodeMap,
+      });
+      const registry = inspected.registry;
       const detectedCaps = parseComfyObjectInfoCapabilities(nodeMap);
 
       const primaryDevice = stats.devices?.[0];
-      const hasCheckpoints = checkpoints.length > 0;
+      const hasCheckpoints = registry.checkpoints.length > 0;
       const ipAdapterDetected =
-        detectedCaps.ipAdapterUnifiedLoader && detectedCaps.ipAdapterAdvanced;
+        registry.ipAdapterUnifiedNodeDetected &&
+        registry.ipAdapterAdvancedNodeDetected;
+      const faceIdDetected =
+        registry.faceIdUnifiedNodeDetected &&
+        registry.faceIdApplyNodeDetected &&
+        registry.insightFaceDetected;
       const controlNetDetected =
-        detectedCaps.controlNetLoader &&
-        detectedCaps.controlNetApplyAdvanced &&
-        detectedCaps.controlNetModels.length > 0;
+        registry.controlNetLoaderDetected &&
+        registry.controlNetApplyDetected &&
+        registry.controlNetModels.length > 0;
 
       const baseMsg = hasCheckpoints
-        ? `Connecté à ${role === 'gpu' ? 'ComfyUI GPU' : 'ComfyUI'} (${checkpoints.length} modèle${checkpoints.length > 1 ? 's' : ''} détecté${checkpoints.length > 1 ? 's' : ''}).`
+        ? `Connecté à ${role === 'gpu' ? 'ComfyUI GPU' : 'ComfyUI'} (${registry.checkpoints.length} modèle${registry.checkpoints.length > 1 ? 's' : ''} détecté${registry.checkpoints.length > 1 ? 's' : ''}).`
         : 'ComfyUI est démarré, mais aucun checkpoint (.safetensors/.ckpt) n’a été trouvé dans models/checkpoints.';
 
       return {
         detectedCapabilities: detectedCaps,
+        registry,
+        nodeSchemas: nodeMap,
         provider: {
           id: this.id,
           name: roleLabel,
@@ -649,19 +655,23 @@ export class ComfyUIProvider implements AIProvider {
           message: fallbackNote ? `${baseMsg} ${fallbackNote}` : baseMsg,
           endpoint: baseUrl,
           activeEndpointRole: role,
-          models: checkpoints,
+          models: registry.checkpoints,
           capabilities: {
             txt2img: hasCheckpoints,
             img2img: hasCheckpoints,
             referenceGuidance: hasCheckpoints,
             ipAdapterDetected,
+            faceIdDetected,
             controlNetDetected,
-            cannyDetected: detectedCaps.cannyNode,
-            depthPreprocessorDetected: Boolean(detectedCaps.depthNodeName),
+            cannyDetected: registry.cannyPreprocessorDetected,
+            depthPreprocessorDetected: registry.depthPreprocessorDetected,
+            openPoseDetected: registry.openPosePreprocessorDetected,
             upscaleDetected: detectedCaps.upscaleDetected,
-            controlNetModels: detectedCaps.controlNetModels,
-            ipAdapterPresets: detectedCaps.ipAdapterPresets,
+            sdxlReady: registry.sdxlStackReady,
+            controlNetModels: registry.controlNetModels,
+            ipAdapterPresets: registry.ipAdapterPresets,
             inpaint: false,
+            registry,
           },
           costNotice:
             role === 'gpu'
@@ -711,8 +721,8 @@ export class ComfyUIProvider implements AIProvider {
   private async resolveActiveEndpoint(
     settings: StudioSettings
   ): Promise<EndpointProbeResult> {
-    const gpuUrl = (settings.comfyuiGpuUrl || '').trim().replace(/\/+$/, '');
-    const cpuUrl = settings.comfyuiUrl.trim().replace(/\/+$/, '');
+    const gpuUrl = resolveGpuComfyEndpoint(settings);
+    const localUrl = resolveLocalComfyEndpoint(settings);
     const preference = settings.preferredComfyEndpoint || 'auto';
 
     if (preference === 'gpu') {
@@ -741,17 +751,16 @@ export class ComfyUIProvider implements AIProvider {
     }
 
     if (preference === 'cpu') {
-      return this.probeEndpoint(cpuUrl, 'cpu');
+      return this.probeEndpoint(localUrl || settings.comfyuiUrl, 'cpu');
     }
 
-    // Auto mode: try GPU first if configured, fallback cleanly to CPU local
     if (gpuUrl) {
       const gpuProbe = await this.probeEndpoint(gpuUrl, 'gpu');
       if (gpuProbe.provider.status === 'ready') {
         return gpuProbe;
       }
       const cpuProbe = await this.probeEndpoint(
-        cpuUrl,
+        localUrl || settings.comfyuiUrl,
         'cpu',
         '(Repli automatique sur CPU car le GPU distant est hors ligne.)'
       );
@@ -761,12 +770,12 @@ export class ComfyUIProvider implements AIProvider {
       return {
         provider: {
           ...cpuProbe.provider,
-          message: `GPU (${gpuUrl}) et CPU local (${cpuUrl}) sont actuellement hors ligne.`,
+          message: `GPU (${gpuUrl}) et CPU local (${settings.comfyuiUrl}) sont actuellement hors ligne.`,
         },
       };
     }
 
-    return this.probeEndpoint(cpuUrl, 'cpu');
+    return this.probeEndpoint(localUrl || settings.comfyuiUrl, 'cpu');
   }
 
   async getStatus(settings: StudioSettings): Promise<ProviderInfo> {
@@ -821,7 +830,8 @@ export class ComfyUIProvider implements AIProvider {
   async execute(
     context: ProviderExecutionContext
   ): Promise<ProviderExecutionResult> {
-    const { job, settings, referenceImage, onProgress, signal } = context;
+    const { job, settings, referenceImage, workflowDecision, onProgress, signal } =
+      context;
     const resolved = await this.resolveActiveEndpoint(settings);
     const status = resolved.provider;
     if (status.status !== 'ready' || !status.endpoint) {
@@ -830,6 +840,10 @@ export class ComfyUIProvider implements AIProvider {
 
     const baseUrl = status.endpoint;
     const chosenCheckpoint =
+      (workflowDecision?.checkpoint &&
+      status.models.includes(workflowDecision.checkpoint)
+        ? workflowDecision.checkpoint
+        : undefined) ??
       (job.modelName && status.models.includes(job.modelName)
         ? job.modelName
         : undefined) ??
@@ -852,7 +866,7 @@ export class ComfyUIProvider implements AIProvider {
       (job.mode === 'img2img' || job.mode === 'reference') &&
       referenceImage
     ) {
-      await onProgress(15, 'Envoi de l’image source vers ComfyUI...');
+      await onProgress(15, 'Envoi de la photo vers ComfyUI...');
       const uploadedName = await this.uploadImageToComfy(
         baseUrl,
         referenceImage.buffer,
@@ -860,29 +874,57 @@ export class ComfyUIProvider implements AIProvider {
         signal
       );
 
-      const built = buildImg2ImgWorkflowDetailed({
-        checkpoint: chosenCheckpoint,
-        uploadedFilename: uploadedName,
-        positivePrompt: job.compiledPrompt,
-        negativePrompt: job.negativePrompt,
-        width: job.width,
-        height: job.height,
-        steps: job.steps,
-        cfgScale: job.cfgScale,
-        denoise: job.denoiseStrength,
-        seed: job.seed,
-        samplerName: job.sampler,
-        scheduler: job.scheduler,
-        profile: job.profile,
-        useIPAdapter: job.useIPAdapter,
-        ipAdapterStrength: job.ipAdapterStrength,
-        useControlNet: job.useControlNet,
-        controlNetType: job.controlNetType,
-        controlNetStrength: job.controlNetStrength,
-        detectedCapabilities: resolved.detectedCapabilities,
-      });
-      workflow = built.workflow;
-      engineModulesUsed = built.modulesUsed;
+      if (workflowDecision) {
+        const finalDecision = {
+          ...workflowDecision,
+          checkpoint: chosenCheckpoint,
+        };
+        const commonArgs = {
+          decision: finalDecision,
+          uploadedFilename: uploadedName,
+          positivePrompt: job.compiledPrompt,
+          negativePrompt: job.negativePrompt,
+          seed: job.seed,
+          registry: resolved.registry,
+          nodeSchemas: resolved.nodeSchemas,
+        };
+
+        const built =
+          finalDecision.workflowId === 'couple_family_sdxl'
+            ? buildFamilyPortraitWorkflow(commonArgs)
+            : finalDecision.workflowId === 'full_body_sdxl'
+              ? buildFullBodyPortraitWorkflow(commonArgs)
+              : finalDecision.workflowId === 'cpu_fallback_sd15'
+                ? buildCpuFallbackWorkflow(commonArgs)
+                : buildPortraitIdentityWorkflow(commonArgs);
+
+        workflow = built.workflow;
+        engineModulesUsed = built.modulesUsed;
+      } else {
+        const built = buildImg2ImgWorkflowDetailed({
+          checkpoint: chosenCheckpoint,
+          uploadedFilename: uploadedName,
+          positivePrompt: job.compiledPrompt,
+          negativePrompt: job.negativePrompt,
+          width: job.width,
+          height: job.height,
+          steps: job.steps,
+          cfgScale: job.cfgScale,
+          denoise: job.denoiseStrength,
+          seed: job.seed,
+          samplerName: job.sampler,
+          scheduler: job.scheduler,
+          profile: job.profile,
+          useIPAdapter: job.useIPAdapter,
+          ipAdapterStrength: job.ipAdapterStrength,
+          useControlNet: job.useControlNet,
+          controlNetType: job.controlNetType,
+          controlNetStrength: job.controlNetStrength,
+          detectedCapabilities: resolved.detectedCapabilities,
+        });
+        workflow = built.workflow;
+        engineModulesUsed = built.modulesUsed;
+      }
     } else {
       workflow = buildTxt2ImgWorkflow({
         checkpoint: chosenCheckpoint,
@@ -901,7 +943,7 @@ export class ComfyUIProvider implements AIProvider {
 
     await onProgress(
       25,
-      `Soumission (${engineModulesUsed.join(' + ')}) vers ${status.activeEndpointRole === 'gpu' ? 'GPU' : 'CPU'}...`
+      `Exécution (${engineModulesUsed.join(' + ')}) sur ${status.activeEndpointRole === 'gpu' ? 'GPU' : 'CPU'}...`
     );
     const clientId = crypto.randomUUID();
     const promptRes = await this.fetchWithTimeout(
@@ -918,7 +960,7 @@ export class ComfyUIProvider implements AIProvider {
     if (!promptRes.ok) {
       const errText = await promptRes.text().catch(() => '');
       throw new Error(
-        `ComfyUI a refusé le workflow (HTTP ${promptRes.status}): ${errText.slice(0, 200)}`
+        `ComfyUI a refusé le workflow (HTTP ${promptRes.status}): ${errText.slice(0, 220)}`
       );
     }
 
@@ -946,7 +988,7 @@ export class ComfyUIProvider implements AIProvider {
       if (Date.now() - startedAt > timeoutMs) {
         await this.cancelAtEndpoint(baseUrl, promptId);
         throw new Error(
-          `Délai maximal dépassé (${Math.round(timeoutMs / 1000)}s). Vérifiez la VRAM ou réduisez les dimensions/steps.`
+          `Délai maximal dépassé (${Math.round(timeoutMs / 1000)}s). Vérifiez la VRAM ou relancez sur GPU.`
         );
       }
 
@@ -996,7 +1038,7 @@ export class ComfyUIProvider implements AIProvider {
           if (running) {
             await onProgress(
               Math.round(40 + elapsedRatio * 100),
-              `Génération (${engineModulesUsed.join(' + ')}) en cours...`,
+              `Transformation en cours (${engineModulesUsed.join(' + ')})...`,
               promptId
             );
           } else {
@@ -1030,7 +1072,7 @@ export class ComfyUIProvider implements AIProvider {
       throw new Error('ComfyUI a terminé sans produire d’image.');
     }
 
-    await onProgress(92, 'Téléchargement des images générées...', promptId);
+    await onProgress(90, 'Récupération du portrait numérique...', promptId);
 
     const images: ProviderGeneratedImage[] = [];
     for (const ref of outputRefs) {
